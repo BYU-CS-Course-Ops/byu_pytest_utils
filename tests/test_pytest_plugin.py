@@ -22,7 +22,7 @@ from byu_pytest_utils.html_comparison import models
 from byu_pytest_utils.html_comparison.renderers import TieredTestRenderer
 
 
-def run_pytest(tmp_path, source: str, gradescope: bool = False):
+def run_pytest(tmp_path, source: str, gradescope: bool = False, options=()):
     """Run one pytest session over `source` in a directory of its own."""
     (tmp_path / "test_generated.py").write_text(source)
 
@@ -33,7 +33,7 @@ def run_pytest(tmp_path, source: str, gradescope: bool = False):
         env.pop("GRADESCOPE", None)
 
     return subprocess.run(
-        [sys.executable, "-m", "pytest", "test_generated.py", "-q", "-p", "no:randomly"],
+        [sys.executable, "-m", "pytest", "test_generated.py", "-q", "-p", "no:randomly", *options],
         cwd=tmp_path,
         capture_output=True,
         text=True,
@@ -54,6 +54,78 @@ def assert_session_survived(result):
     output = result.stdout + result.stderr
     assert "INTERNALERROR" not in output, output
     assert result.returncode == 0, output
+
+
+def test_dialog_collection_and_selected_runtime_scores(tmp_path):
+    """Both the in-process and external dialog must wait for their own test item."""
+    source = """
+import sys
+from byu_pytest_utils import dialog, dialog_exec, max_score, ensure_missing
+
+@max_score(10)
+@dialog('expected.txt', 'student.py')
+def test_script():
+    pass
+
+@max_score(10)
+@ensure_missing('observed.txt')
+@dialog_exec('expected.txt', sys.executable, 'student.py', 'file', output_file='observed.txt')
+def test_external():
+    pass
+"""
+    (tmp_path / "expected.txt").write_text("Correct: ``yes;answer;50`` ``yes;second;50``\n")
+    (tmp_path / "student.py").write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "with Path('runs.txt').open('a') as log:\n"
+        "    log.write('run\\n')\n"
+        "if len(sys.argv) > 1:\n"
+        "    Path('observed.txt').write_text('Correct: yes xxx\\n')\n"
+        "else:\n"
+        "    print('Correct: yes yes')\n"
+    )
+    observed = tmp_path / "observed.txt"
+    observed.write_text("keep during collection")
+    runs = tmp_path / "runs.txt"
+    collection = run_pytest(tmp_path, source, options=("--collect-only",))
+    assert_session_survived(collection)
+    for name in ("test_script[stdout]", "test_external[expected.txt]"):
+        assert f"test_generated.py::{name}" in collection.stdout
+    assert not runs.exists()
+    assert observed.read_text() == "keep during collection"
+
+    single = run_pytest(tmp_path, source, gradescope=True, options=("-k", "test_script"))
+    assert_session_survived(single)
+    assert runs.read_text().splitlines() == ["run"]
+    assert observed.read_text() == "keep during collection"
+
+    whole = run_pytest(tmp_path, source, gradescope=True)
+    assert whole.returncode == 1, whole.stdout + whole.stderr
+    assert "1 failed, 1 passed" in whole.stdout
+    assert runs.read_text().splitlines() == ["run"] * 3
+    results = json.loads((tmp_path / "results.json").read_text())
+    earned = {test["name"]: (test["score"], test["max_score"]) for test in results["tests"]}
+    assert earned == {"test_script": (10, 10), "test_external": (5, 10)}
+
+
+def test_missing_dialog_key_fails_the_item_at_runtime(tmp_path):
+    source = """
+from byu_pytest_utils import dialog, max_score
+
+@max_score(4)
+@dialog('missing-key.txt', 'student.py')
+def test_missing_key():
+    pass
+"""
+    collection = run_pytest(tmp_path, source, options=("--collect-only",))
+    assert_session_survived(collection)
+    assert "test_generated.py::test_missing_key[stdout]" in collection.stdout
+
+    runtime = run_pytest(tmp_path, source, gradescope=True)
+    assert runtime.returncode == 1, runtime.stdout + runtime.stderr
+    assert "FAILED test_generated.py::test_missing_key[stdout]" in runtime.stdout
+    result, = json.loads((tmp_path / "results.json").read_text())["tests"]
+    assert (result["score"], result["max_score"]) == (0, 4)
 
 
 def test_a_test_inside_a_class_runs(tmp_path):

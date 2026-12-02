@@ -7,7 +7,7 @@ import sys
 import traceback
 import warnings
 from collections import defaultdict
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path, PosixPath
 from typing import Union
 
@@ -22,16 +22,29 @@ PS = Union[Path, str]
 
 TEST_RESULTS = defaultdict(list)
 
-def _make_group_stats_decorator(group_stats):
+def _dialog_test(run, dialog_file, output_file):
+    # The scoring API consolidates rubric groups into one result per output.
+    if output_file is None:
+        group = 'stdout'
+        run = partial(run, expected_stdio=dialog_file)
+    else:
+        group = Path(dialog_file).name
+        run = partial(run, expected_files=[(dialog_file, output_file)])
+
     def decorator(func):
-        # func should have empty (pass) body and no arguments
+        group_stats = {group: None}
+
         def new_func(group_name):
-            group_stat = group_stats[group_name]
+            results = run()
+            # Failure to load arguments or expected files is a test failure.
+            group_stat = results['load-tests'] if 'load-tests' in results else results[group_name]
+            group_stats[group_name] = group_stat
             if not group_stat['passed']:
                 assert group_stat['observed'] == group_stat['expected']
         new_func._group_stats = group_stats
         new_func.__name__ = func.__name__
         new_func.__module__ = func.__module__
+        new_func.__doc__ = func.__doc__
         return new_func
 
     return decorator
@@ -508,29 +521,14 @@ def dialog_exec(dialog_file, executable, *args, output_file=None,
         for argument in deprecated:
             warnings.warn(f'Argument {argument} is no longer supported')
 
-    if output_file is not None:
-        group_stats = run_exec(executable, *args,
-                               expected_files=[(dialog_file, output_file)],
-                               read_timeout=read_timeout)
-    else:
-        group_stats = run_exec(executable, *args,
-                               expected_stdio=dialog_file,
-                               read_timeout=read_timeout)
-
-    return _make_group_stats_decorator(group_stats)
+    run = partial(run_exec, executable, *args, read_timeout=read_timeout)
+    return _dialog_test(run, dialog_file, output_file)
 
 def dialog(dialog_file, script, *script_args, output_file=None):
     from . import _get_caller_folder
 
     script = (_get_caller_folder() / script).resolve()
-
-    if output_file is not None:
-        group_stats = run_script(script, *script_args,
-                                 expected_files=[(dialog_file, output_file)])
-    else:
-        group_stats = run_script(script, *script_args, expected_stdio=dialog_file)
-
-    return _make_group_stats_decorator(group_stats)
+    return _dialog_test(partial(run_script, script, *script_args), dialog_file, output_file)
 
 
 def record_script(dialog_file, script_name, *script_args):
