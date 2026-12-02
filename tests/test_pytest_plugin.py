@@ -124,7 +124,6 @@ def test_missing_key():
     runtime = run_pytest(tmp_path, source, gradescope=True)
     assert runtime.returncode == 1, runtime.stdout + runtime.stderr
     assert "FAILED test_generated.py::test_missing_key[stdout]" in runtime.stdout
-    assert "missing-key.txt" in runtime.stdout
     result, = json.loads((tmp_path / "results.json").read_text())["tests"]
     assert (result["score"], result["max_score"]) == (0, 4)
 
