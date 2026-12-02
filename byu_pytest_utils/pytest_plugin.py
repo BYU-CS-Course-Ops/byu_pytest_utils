@@ -74,24 +74,24 @@ def pytest_generate_tests(metafunc):
     # named for its class as well, and is filed under a key nothing looks up.
     test_name = _stats_key(metafunc.definition.nodeid)
 
+    test_group_stats[test_name] = {'max_score': getattr(metafunc.function, 'max_score', 0)}
     if hasattr(metafunc.function, '_group_stats'):
-        group_stats = metafunc.function._group_stats
-
-        for group_name, stats in group_stats.items():
-            stats['max_score'] *= getattr(metafunc.function, 'max_score', 0)
-            stats['score'] *= getattr(metafunc.function, 'max_score', 0)
-            test_group_stats[f'{test_name}[{group_name}]'] = stats
-
-        metafunc.parametrize('group_name', group_stats.keys())
-    else:
-        test_group_stats[test_name] = {
-            'max_score': getattr(metafunc.function, 'max_score', 0)
-        }
+        metafunc.parametrize('group_name', metafunc.function._group_stats.keys())
 
 
 @pytest.hookimpl(hookwrapper=True)
-def pytest_runtest_makereport(item):
+def pytest_runtest_makereport(item, call):
     x = yield
+    group_stats = getattr(item._obj, '_group_stats', None)
+    if group_stats is not None:
+        group = item.callspec.params['group_name']
+        if call.when == 'setup':
+            group_stats[group] = None
+        elif call.when == 'call' and group_stats[group] is not None:
+            result = group_stats[group]
+            points = getattr(item._obj, 'max_score', 0)
+            _stats_for(item.nodeid).update(result, score=result['score'] * points,
+                                          max_score=result['max_score'] * points)
     if item._obj not in metadata:
         metadata[item._obj] = {}
     metadata[item._obj]['max_score'] = getattr(item._obj, 'max_score', 0)
