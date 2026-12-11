@@ -26,7 +26,8 @@ def test_infinite_loop_is_stopped(tmp_path):
     assert seconds < 5
     assert observed.startswith('bar\n')
     assert 'did not finish within 1 seconds; do you have an infinite loop?' in observed
-    assert 'script.py", line 3' in observed  # where it was stopped
+    # Where it was stopped: the loop, which is line 2 or 3 depending on the Python version
+    assert 'script.py", line 2' in observed or 'script.py", line 3' in observed
 
 
 def test_infinite_loop_that_catches_exceptions_is_stopped(tmp_path):
