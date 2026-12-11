@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import builtins
 import re
 import runpy
 import subprocess as sp
@@ -373,21 +374,33 @@ def _run_script(
 
     output_tokens = []
 
+    # The replacements below are installed in `builtins`, so that modules the
+    # script imports use them too. Keep the originals to restore afterwards.
+    real_print = builtins.print
+    real_input = builtins.input
+
     @wraps(input)
     def _py_input(prompt=''):
-        output_tokens.append(prompt)
+        output_tokens.append(str(prompt))
         if not inputs:
             raise Exception("input() called more times than expected")
         input_text = inputs.pop(0)
         output_tokens.append(input_text + '\n')
         if echo_output:
-            print(input_text)
+            real_print(input_text)
         return input_text
 
     @wraps(print)
     def _py_print(*values, **kwargs):
-        sep = kwargs.get('sep', ' ')
-        end = kwargs.get('end', '\n')
+        file = kwargs.get('file')
+        if file is not None and file is not sys.stdout:
+            # Not standard output (e.g. sys.stderr or an open file)
+            real_print(*values, **kwargs)
+            return
+        sep = kwargs.get('sep')
+        end = kwargs.get('end')
+        sep = ' ' if sep is None else sep
+        end = '\n' if end is None else end
         res = sep.join(str(t) for t in values) + end
         output_tokens.append(res)
 
@@ -398,6 +411,10 @@ def _run_script(
     }
 
     # Run script as __main__
+    # init_globals only reach the script itself: a module it imports looks up
+    # print() and input() in builtins, so replace them there for the run.
+    builtins.print = _py_print
+    builtins.input = _py_input
     try:
         runpy.run_path(script_name, _globals, module)
 
@@ -415,7 +432,11 @@ def _run_script(
                 break
         stack_trace = "\n".join(stack_trace[index:])
         output_tokens.append(f"\nException: {ex}\n{stack_trace}")
-        
+
+    finally:
+        builtins.print = real_print
+        builtins.input = real_input
+
     return ''.join(output_tokens)
 
 
