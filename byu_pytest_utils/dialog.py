@@ -1,10 +1,13 @@
 import argparse
 import asyncio
 import builtins
+import ctypes
+import os
 import re
 import runpy
 import subprocess as sp
 import sys
+import threading
 import traceback
 import warnings
 from collections import defaultdict
@@ -22,6 +25,12 @@ GAP = '~'
 PS = Union[Path, str]
 
 TEST_RESULTS = defaultdict(list)
+
+# Limits for a script that `dialog` runs inside the pytest process
+DEFAULT_SCRIPT_TIMEOUT = 60  # seconds, the same as an external program gets
+SCRIPT_TIMEOUT_ENV = 'BYU_PYTEST_UTILS_SCRIPT_TIMEOUT'
+MAX_SCRIPT_OUTPUT = 100_000  # characters
+MAX_REPORTED_OUTPUT = 5_000  # characters kept from a script that was stopped
 
 def _make_group_stats_decorator(group_stats):
     def decorator(func):
@@ -360,19 +369,119 @@ def _run_exec(executable, *args, inputs=None, read_timeout=1, run_timeout=60):
     return output
 
 
+class _ScriptStopped(BaseException):
+    """
+    Raised inside a script to stop it.
+    Not an Exception, so that `except Exception` in the script lets it through.
+    """
+
+
+class _ScriptTimeout(_ScriptStopped):
+    pass
+
+
+class _ScriptOutputLimit(_ScriptStopped):
+    pass
+
+
+def _default_script_timeout():
+    """Seconds a script may run: the environment's value, or the default"""
+    value = os.environ.get(SCRIPT_TIMEOUT_ENV)
+    if not value:
+        return DEFAULT_SCRIPT_TIMEOUT
+    try:
+        return float(value)
+    except ValueError:
+        warnings.warn(f'{SCRIPT_TIMEOUT_ENV} should be a number of seconds, not {value!r}')
+        return DEFAULT_SCRIPT_TIMEOUT
+
+
+def _raise_in_thread(thread_id, exception):
+    """Have `thread_id` raise `exception` at its next bytecode; None withdraws one not yet raised"""
+    target = ctypes.py_object(exception) if exception is not None else ctypes.c_void_p(None)
+    ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(thread_id), target)
+
+
+class _Watchdog:
+    """
+    Stops the script running in the current thread after `timeout` seconds,
+    by raising _ScriptTimeout in it.
+
+    A script blocked outside the interpreter (e.g. in time.sleep) is only
+    stopped once it returns to Python code. The exception is raised again
+    every RETRY seconds, as a bare `except:` in a loop may swallow it.
+    """
+    RETRY = 0.5
+
+    def __init__(self, timeout):
+        self.timeout = timeout
+        self._thread_id = threading.get_ident()
+        self._done = threading.Event()
+        self._lock = threading.Lock()
+        self._fired = False
+        self._watcher = None
+
+    def start(self):
+        if self.timeout is None or self.timeout <= 0 or not hasattr(ctypes, 'pythonapi'):
+            return
+        self._watcher = threading.Thread(target=self._watch, daemon=True)
+        self._watcher.start()
+
+    def _watch(self):
+        wait = self.timeout
+        while not self._done.wait(wait):
+            with self._lock:
+                if self._done.is_set():
+                    return
+                _raise_in_thread(self._thread_id, _ScriptTimeout)
+                self._fired = True
+            wait = self.RETRY
+
+    def stop(self):
+        """Stop watching. Once this returns, no _ScriptTimeout is on its way."""
+        while True:
+            try:
+                with self._lock:
+                    self._done.set()
+                    if self._fired:
+                        _raise_in_thread(self._thread_id, None)
+                return
+            except _ScriptTimeout:
+                # It arrived while we were stopping. Finish stopping.
+                continue
+
+
+def _where_in_script(script_name):
+    """The stack of the exception being handled, from the script's first frame on"""
+    script_name = Path(script_name).name
+    frames = [
+        frame for frame in traceback.extract_tb(sys.exc_info()[2])
+        if frame.filename != __file__
+    ]
+    for i, frame in enumerate(frames):
+        if Path(frame.filename).name == script_name:
+            return ''.join(traceback.format_list(frames[i:]))
+    return ''
+
+
 def _run_script(
         script_name, *args,
         inputs: list[str] = None,
         module='__main__',
-        echo_output=True
+        echo_output=True,
+        timeout=None,
+        max_output=MAX_SCRIPT_OUTPUT
 ):
     if inputs is None:
         inputs = []
+    if timeout is None:
+        timeout = _default_script_timeout()
 
     # Intercept input, print, and sys.argv
     sys.argv = [script_name, *(str(a) for a in args)]
 
     output_tokens = []
+    output_size = [0]
 
     # The replacements below are installed in `builtins`, so that modules the
     # script imports use them too. Keep the originals to restore afterwards.
@@ -402,6 +511,9 @@ def _run_script(
         sep = ' ' if sep is None else sep
         end = '\n' if end is None else end
         res = sep.join(str(t) for t in values) + end
+        output_size[0] += len(res)
+        if output_size[0] > max_output:
+            raise _ScriptOutputLimit()
         output_tokens.append(res)
 
     _globals = {
@@ -415,8 +527,36 @@ def _run_script(
     # print() and input() in builtins, so replace them there for the run.
     builtins.print = _py_print
     builtins.input = _py_input
+    watchdog = _Watchdog(timeout)
+
+    def stopped(reason):
+        # Keep the start of the output: it is compared to the expected output
+        # character by character, and a runaway script may have printed a lot
+        output = ''.join(output_tokens)
+        if len(output) > MAX_REPORTED_OUTPUT:
+            output = output[:MAX_REPORTED_OUTPUT] + '\n[the rest of the output was left out]'
+        output_tokens[:] = [output, f'\nError: {reason}\n{_where_in_script(script_name)}']
+
     try:
-        runpy.run_path(script_name, _globals, module)
+        try:
+            watchdog.start()
+            runpy.run_path(script_name, _globals, module)
+        finally:
+            watchdog.stop()
+
+    except SystemExit as ex:
+        # exit() ends the program; it is not an error. As when the program is
+        # run directly, a message given to exit() goes to stderr.
+        if ex.code is not None and not isinstance(ex.code, int):
+            real_print(ex.code, file=sys.stderr)
+
+    except _ScriptTimeout:
+        stopped(f'The program did not finish within {timeout:g} seconds; '
+                f'do you have an infinite loop?')
+
+    except _ScriptOutputLimit:
+        stopped(f'The program printed more than {max_output} characters; '
+                f'do you have an infinite loop?')
 
     except Exception as ex:
         if isinstance(script_name, Path):
@@ -510,13 +650,19 @@ def run_script(script_name, *args,
                expected_stdio: Path = None,
                expected_files: list[tuple[Path, Path]] = None,
                module='__main__',
-               echo_output=True
+               echo_output=True,
+               timeout=None
                ) -> dict:
+    """
+    :param timeout: seconds the script may run before it is stopped and the
+                    test fails. Defaults to the BYU_PYTEST_UTILS_SCRIPT_TIMEOUT
+                    environment variable, or 60. Zero or less means no limit.
+    """
     return _run_dialog(
         _run_script, script_name, *args,
         expected_stdio=expected_stdio,
         expected_files=expected_files,
-        module=module, echo_output=echo_output)
+        module=module, echo_output=echo_output, timeout=timeout)
 
 
 #
